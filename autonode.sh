@@ -57,10 +57,72 @@ run_step() {
     echo "✔️  Шаг '$step_name' завершён и сохранён."
 }
 
+# Запускает шаг только если соответствующий флаг (INSTALL_*) равен "y"
+run_optional_step() {
+    local step_name="$1"
+    local step_func="$2"
+    local flag_var="$3"
+    if [ "${!flag_var:-n}" = "y" ]; then
+        run_step "$step_name" "$step_func"
+    else
+        echo "⏭️  Шаг '$step_name' пропущен по вашему выбору."
+    fi
+}
+
 if [ "$(id -u)" -ne 0 ]; then
     echo "Этот скрипт должен быть запущен от root."
     exit 1
 fi
+
+# Задаёт вопрос y/n один раз и сохраняет ответ в переменную и в vars.env
+# Использование: ask_yn ИМЯ_ПЕРЕМЕННОЙ "Вопрос" y|n
+ask_yn() {
+    local var_name="$1"
+    local prompt="$2"
+    local default="$3"
+    local current="${!var_name:-}"
+    local answer
+
+    if [ -n "$current" ]; then
+        echo "Используем ранее сохранённый ответ: $var_name=$current"
+        return 0
+    fi
+
+    while true; do
+        read -r -p "$prompt (y/n) [по умолчанию $default]: " answer
+        answer="${answer:-$default}"
+        case "${answer,,}" in
+            y|yes|д|да) answer="y"; break ;;
+            n|no|н|нет) answer="n"; break ;;
+            *) echo "Введите y или n." ;;
+        esac
+    done
+
+    printf -v "$var_name" '%s' "$answer"
+    save_var "$var_name" "$answer"
+}
+
+ask_components() {
+    echo ""
+    echo "=== Выбор устанавливаемых компонентов ==="
+    echo "(ответы сохраняются; чтобы изменить их, запустите скрипт с --reset)"
+    echo ""
+
+    ask_yn INSTALL_TUNING     "Применить сетевые оптимизации под Xray (sysctl, лимиты, синхронизация времени)?" y
+    ask_yn INSTALL_SELFSTEAL  "Установить Selfsteal (Caddy + сайт-маскировка)?" y
+    ask_yn INSTALL_REMNANODE  "Установить remnanode (Remnawave Node)?" y
+    ask_yn INSTALL_WARP       "Установить Cloudflare WARP?" n
+
+    # Вынос SSL-сертификатов имеет смысл только если есть и Caddy, и нода
+    if [ "$INSTALL_SELFSTEAL" = "y" ] && [ "$INSTALL_REMNANODE" = "y" ]; then
+        ask_yn INSTALL_SSL "Вынести SSL-сертификаты из контейнера и примонтировать к ноде?" n
+    else
+        INSTALL_SSL="n"
+        save_var "INSTALL_SSL" "n"
+        echo "Вынос SSL пропущен: он требует и Selfsteal, и remnanode."
+    fi
+    echo ""
+}
 
 add_to_sysctl() {
     local key="$1"
@@ -78,6 +140,30 @@ validate_ip() {
 
 validate_port() {
     echo "$1" | grep -Eq '^[0-9]+$' && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+# Спрашивает IP и порт панели (нужны для правила UFW и для remnanode)
+ensure_panel_vars() {
+    if [ -z "${PANEL_IP:-}" ]; then
+        read -p "Введите IP панели управления: " PANEL_IP
+        until validate_ip "$PANEL_IP"; do
+            read -p "Некорректный IP. Введите IP панели управления еще раз: " PANEL_IP
+        done
+        save_var "PANEL_IP" "$PANEL_IP"
+    else
+        echo "Используем ранее сохранённый IP панели: $PANEL_IP"
+    fi
+
+    if [ -z "${PANEL_PORT:-}" ]; then
+        read -p "Введите порт панели управления [по умолчанию 2222]: " PANEL_PORT
+        PANEL_PORT=${PANEL_PORT:-2222}
+        until validate_port "$PANEL_PORT"; do
+            read -p "Некорректный порт. Введите порт панели еще раз: " PANEL_PORT
+        done
+        save_var "PANEL_PORT" "$PANEL_PORT"
+    else
+        echo "Используем ранее сохранённый порт панели: $PANEL_PORT"
+    fi
 }
 
 step_base_packages() {
@@ -219,7 +305,7 @@ step_ufw() {
 
     if [ "$RESTRICT_SSH" = "y" ]; then
         local CLIENT_IP
-        CLIENT_IP=$(echo "$SSH_CLIENT" | awk '{print $1}')
+        CLIENT_IP=$(echo "${SSH_CLIENT:-}" | awk '{print $1}')
         if [ -z "$CLIENT_IP" ]; then
             read -p "Не удалось определить IP клиента. Введите ваш IP вручную: " CLIENT_IP
         fi
@@ -243,28 +329,13 @@ step_ufw() {
     ufw allow 443 comment "HTTPS"
     ufw allow 80 comment "HTTP - ACME challenge"
 
-    if [ -z "${PANEL_IP:-}" ]; then
-        read -p "Введите IP панели управления: " PANEL_IP
-        until validate_ip "$PANEL_IP"; do
-            read -p "Некорректный IP. Введите IP панели управления еще раз: " PANEL_IP
-        done
-        save_var "PANEL_IP" "$PANEL_IP"
+    # Правило для панели нужно только если ставится remnanode
+    if [ "${INSTALL_REMNANODE:-n}" = "y" ]; then
+        ensure_panel_vars
+        ufw allow from "$PANEL_IP" to any port "$PANEL_PORT" proto tcp comment "Panel"
     else
-        echo "Используем ранее сохранённый IP панели: $PANEL_IP"
+        echo "remnanode не выбран — правило для панели не добавляем."
     fi
-
-    if [ -z "${PANEL_PORT:-}" ]; then
-        read -p "Введите порт панели управления [по умолчанию 2222]: " PANEL_PORT
-        PANEL_PORT=${PANEL_PORT:-2222}
-        until validate_port "$PANEL_PORT"; do
-            read -p "Некорректный порт. Введите порт панели еще раз: " PANEL_PORT
-        done
-        save_var "PANEL_PORT" "$PANEL_PORT"
-    else
-        echo "Используем ранее сохранённый порт панели: $PANEL_PORT"
-    fi
-
-    ufw allow from "$PANEL_IP" to any port "$PANEL_PORT" proto tcp comment "Panel"
 
     ufw --force enable
     echo "UFW настроен и включён."
@@ -293,12 +364,70 @@ EOF
     ulimit -n 1048576
 }
 
+step_xray_tuning() {
+    echo "Применяем сетевые оптимизации под Xray..."
+
+    # conntrack используется UFW/Docker; подгружаем модуль, чтобы параметр существовал
+    modprobe nf_conntrack 2>/dev/null || true
+
+    cat > /etc/sysctl.d/99-xray-tuning.conf << 'EOF'
+# --- Congestion control ---
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+
+# --- Очереди соединений ---
+net.core.somaxconn = 65535
+net.core.netdev_max_backlog = 16384
+net.ipv4.tcp_max_syn_backlog = 8192
+
+# --- Диапазон локальных портов (исходящие соединения Xray) ---
+net.ipv4.ip_local_port_range = 10240 65535
+
+# --- Поведение TCP ---
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+
+# --- Keepalive (быстрее убираем «мёртвые» соединения) ---
+net.ipv4.tcp_keepalive_time = 300
+net.ipv4.tcp_keepalive_intvl = 30
+net.ipv4.tcp_keepalive_probes = 5
+
+# --- Буферы сокетов (TCP и UDP/QUIC) ---
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.ipv4.udp_rmem_min = 8192
+net.ipv4.udp_wmem_min = 8192
+
+# --- Файловые дескрипторы и conntrack ---
+fs.file-max = 2097152
+net.netfilter.nf_conntrack_max = 262144
+EOF
+
+    # Не падаем, если какого-то ключа нет в конкретном ядре
+    sysctl --system > /dev/null || echo "⚠️ Часть параметров sysctl не применилась (это не критично)."
+
+    echo "Включаем синхронизацию времени (важно для TLS/VMess)..."
+    timedatectl set-ntp true 2>/dev/null || true
+
+    echo "Проверка: congestion_control = $(sysctl -n net.ipv4.tcp_congestion_control), qdisc = $(sysctl -n net.core.default_qdisc)"
+}
+
 step_selfsteal() {
     echo "Запуск скрипта Selfsteal..."
     bash <(curl -Ls https://github.com/DigneZzZ/remnawave-scripts/raw/main/selfsteal.sh) @ install
 }
 
 step_remnanode() {
+    # Порт нужен для установки; если ufw-шаг был выполнен без remnanode — спросим здесь
+    if [ -z "${PANEL_PORT:-}" ]; then
+        ensure_panel_vars
+    fi
+
     if [ -z "${NODE_KEY_ENTERED:-}" ]; then
         read -p "Введите secret_key ноды из панели: " KEY
         read -p "Повторите secret_key: " KEY_CONFIRM
@@ -340,80 +469,76 @@ step_warp() {
 }
 
 step_ssl() {
-    if [ -z "${SSL:-}" ]; then
-        read -p "Вынести SSL сертификаты из контейнера и примонтировать к ноде? (y/n) [По умолчанию n]: " SSL
-        SSL=${SSL:-n}
-        save_var "SSL" "$SSL"
+    echo "Выполняется автоматическая настройка томов и путей..."
+
+    local CADDY_COMPOSE="/opt/caddy/docker-compose.yml"
+    if [ -f "$CADDY_COMPOSE" ]; then
+        sed -i 's|caddy_data:data|./caddy_data:data|g' "$CADDY_COMPOSE"
+        sed -i 's|caddy_data:/data|./caddy_data:/data|g' "$CADDY_COMPOSE"
+        echo "Файл $CADDY_COMPOSE успешно обновлен."
+        cd /opt/caddy && docker compose down && docker compose up -d
+        cd - > /dev/null
     else
-        echo "Используем ранее сохранённый ответ: SSL=$SSL"
+        echo "⚠️ Файл $CADDY_COMPOSE не найден. Пропускаем этот шаг."
     fi
 
-    if [ "$SSL" = "y" ]; then
-        echo "Выполняется автоматическая настройка томов и путей..."
+    local NODE_COMPOSE="/opt/remnanode/docker-compose.yml"
+    local CERT_HOST_PATH="/opt/caddy/caddy_data/caddy/certificates/acme-v02.api.letsencrypt.org-directory"
 
-        local CADDY_COMPOSE="/opt/caddy/docker-compose.yml"
-        if [ -f "$CADDY_COMPOSE" ]; then
-            sed -i 's|caddy_data:data|./caddy_data:data|g' "$CADDY_COMPOSE"
-            sed -i 's|caddy_data:/data|./caddy_data:/data|g' "$CADDY_COMPOSE"
-            echo "Файл $CADDY_COMPOSE успешно обновлен."
-            cd /opt/caddy && docker compose down && docker compose up -d
-            cd - > /dev/null
-        else
-            echo "⚠️ Файл $CADDY_COMPOSE не найден. Пропускаем этот шаг."
-        fi
-
-        local NODE_COMPOSE="/opt/remnanode/docker-compose.yml"
-        local CERT_HOST_PATH="/opt/caddy/caddy_data/caddy/certificates/acme-v02.api.letsencrypt.org-directory"
-
-        if [ -f "$NODE_COMPOSE" ]; then
-            if ! grep -q "acme-v02.api.letsencrypt.org" "$NODE_COMPOSE"; then
-                cp "$NODE_COMPOSE" "$NODE_COMPOSE.bak"
-                awk -v certpath="$CERT_HOST_PATH" '
-                    BEGIN { done = 0 }
-                    {
-                        if (!done && $0 ~ /^[[:space:]]*#?[[:space:]]*volumes:[[:space:]]*$/) {
-                            match($0, /^[[:space:]]*/)
-                            indent = substr($0, RSTART, RLENGTH)
-                            print indent "volumes:"
-                            print indent "  - " certpath ":/etc/xray/certs:ro"
-                            done = 1
-                            next
-                        }
-                        print
+    if [ -f "$NODE_COMPOSE" ]; then
+        if ! grep -q "acme-v02.api.letsencrypt.org" "$NODE_COMPOSE"; then
+            cp "$NODE_COMPOSE" "$NODE_COMPOSE.bak"
+            awk -v certpath="$CERT_HOST_PATH" '
+                BEGIN { done = 0 }
+                {
+                    if (!done && $0 ~ /^[[:space:]]*#?[[:space:]]*volumes:[[:space:]]*$/) {
+                        match($0, /^[[:space:]]*/)
+                        indent = substr($0, RSTART, RLENGTH)
+                        print indent "volumes:"
+                        print indent "  - " certpath ":/etc/xray/certs:ro"
+                        done = 1
+                        next
                     }
-                ' "$NODE_COMPOSE" > "$NODE_COMPOSE.tmp"
+                    print
+                }
+            ' "$NODE_COMPOSE" > "$NODE_COMPOSE.tmp"
 
-                if grep -q "$CERT_HOST_PATH" "$NODE_COMPOSE.tmp"; then
-                    mv "$NODE_COMPOSE.tmp" "$NODE_COMPOSE"
-                    echo "Файл $NODE_COMPOSE успешно обновлен."
-                    cd /opt/remnanode && docker compose down && docker compose up -d
-                    cd - > /dev/null
-                else
-                    rm -f "$NODE_COMPOSE.tmp"
-                    echo "⚠️ Не найдена секция 'volumes:' (даже закомментированная) в $NODE_COMPOSE."
-                    echo "   Добавьте вручную том: ${CERT_HOST_PATH}:/etc/xray/certs:ro"
-                fi
+            if grep -q "$CERT_HOST_PATH" "$NODE_COMPOSE.tmp"; then
+                mv "$NODE_COMPOSE.tmp" "$NODE_COMPOSE"
+                echo "Файл $NODE_COMPOSE успешно обновлен."
+                cd /opt/remnanode && docker compose down && docker compose up -d
+                cd - > /dev/null
             else
-                echo "Сертификаты уже примонтированы в $NODE_COMPOSE."
+                rm -f "$NODE_COMPOSE.tmp"
+                echo "⚠️ Не найдена секция 'volumes:' (даже закомментированная) в $NODE_COMPOSE."
+                echo "   Добавьте вручную том: ${CERT_HOST_PATH}:/etc/xray/certs:ro"
             fi
         else
-            echo "⚠️ Файл $NODE_COMPOSE не найден. Пропускаем этот шаг."
+            echo "Сертификаты уже примонтированы в $NODE_COMPOSE."
         fi
+    else
+        echo "⚠️ Файл $NODE_COMPOSE не найден. Пропускаем этот шаг."
     fi
 }
 
+# --- Выбор компонентов (все вопросы задаются сразу, до начала установки) ---
+ask_components
+
+# --- Выполнение ---
 run_step "base_packages"     step_base_packages
-run_step "bbr"                step_bbr
-run_step "ipv6"               step_ipv6
-run_step "create_user"        step_create_user
-run_step "ssh_disable_root"   step_ssh_disable_root
-run_step "ssh_key"            step_ssh_key
-run_step "ufw"                step_ufw
-run_step "limits"             step_limits
-run_step "selfsteal"          step_selfsteal
-run_step "remnanode"          step_remnanode
-run_step "warp"               step_warp
-run_step "ssl"                step_ssl
+run_step "bbr"               step_bbr
+run_step "ipv6"              step_ipv6
+run_step "create_user"       step_create_user
+run_step "ssh_disable_root"  step_ssh_disable_root
+run_step "ssh_key"           step_ssh_key
+run_step "ufw"               step_ufw
+run_step "limits"            step_limits
+
+run_optional_step "xray_tuning" step_xray_tuning INSTALL_TUNING
+run_optional_step "selfsteal"   step_selfsteal   INSTALL_SELFSTEAL
+run_optional_step "remnanode"   step_remnanode   INSTALL_REMNANODE
+run_optional_step "warp"        step_warp        INSTALL_WARP
+run_optional_step "ssl"         step_ssl         INSTALL_SSL
 
 echo "🎉 Настройка сервера успешно завершена!"
 exit 0
